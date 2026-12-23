@@ -8,26 +8,33 @@ import UIKit
 
 /// Where the host finds things. Everything the model touches outside itself is here, so tests point it at a temporary folder.
 public struct ShellHostConfig: Sendable {
-    /// `Games/`: one `<title ID>/` bundle folder per game.
+    /// `Games/`: one `<title ID>/` bundle folder per game (or `Bundle.main.privateFrameworksURL`).
     public var gamesRoot: URL
+    /// Optional additional folder scanned for on-device built games (`Documents/BuiltGames/`).
+    public var builtGamesRoot: URL?
     /// The app's `Documents/games/`: `<title ID>/` holds a game's data, save, temp and log.txt (patch 0003's layout).
     public var appDataRoot: URL
     public var environment: HostEnvironment
     /// Opened by "Update app". Nil: the shell says no address is configured.
     public var updateURL: URL?
+    /// Optional callback invoked when the player taps the "+" Build Game toolbar button.
+    public var onBuildGame: (@MainActor @Sendable () -> Void)?
     public var defaults: @Sendable (String) -> UserDefaults
     public var openURL: @MainActor @Sendable (URL) -> Void
     /// The clock, for the last-played date and its wording.
     public var now: @Sendable () -> Date
 
-    public init(gamesRoot: URL, appDataRoot: URL, environment: HostEnvironment = HostEnvironment(), updateURL: URL? = nil,
+    public init(gamesRoot: URL, appDataRoot: URL, builtGamesRoot: URL? = nil, environment: HostEnvironment = HostEnvironment(),
+                updateURL: URL? = nil, onBuildGame: (@MainActor @Sendable () -> Void)? = nil,
                 defaults: @escaping @Sendable (String) -> UserDefaults = GameDefaults.suite(for:),
                 openURL: @escaping @MainActor @Sendable (URL) -> Void = ShellHostConfig.systemOpen,
                 now: @escaping @Sendable () -> Date = { Date() }) {
         self.gamesRoot = gamesRoot
+        self.builtGamesRoot = builtGamesRoot
         self.appDataRoot = appDataRoot
         self.environment = environment
         self.updateURL = updateURL
+        self.onBuildGame = onBuildGame
         self.defaults = defaults
         self.openURL = openURL
         self.now = now
@@ -175,7 +182,13 @@ public struct ShellHostConfig: Sendable {
     /// a change to one game updates it in place.
     public func reload() {
         forgetCheckedRomfsImages()
-        let scanned = GameCatalogue.scan(root: config.gamesRoot).filter { !isDeleted($0) }
+        var scanned = GameCatalogue.scan(root: config.gamesRoot)
+        if let builtRoot = config.builtGamesRoot {
+            let embeddedIDs = Set(scanned.map(\.id))
+            let extra = GameCatalogue.scan(root: builtRoot).filter { !embeddedIDs.contains($0.id) }
+            scanned.append(contentsOf: extra)
+        }
+        scanned = scanned.filter { !isDeleted($0) }
         let built = scanned.map(detail(for:))
         let order = LibraryOrder.ids(of: built.map(\.game), lastPlayed: Dictionary(uniqueKeysWithValues: scanned.compactMap { e in
             lastPlayed(e.id).map { (e.id, $0) } }))
@@ -393,7 +406,8 @@ public struct ShellHostConfig: Sendable {
             },
             onGlobalPadMapReset: { [weak self] in self?.shellSettings.resetPadMap(); self?.refreshAll() },
             onButtonTest: { [weak self] open in self?.buttonTest(open) },
-            onDeleteGame: { [weak self] id, saves in self?.deleteGame(id, saves: saves) })
+            onDeleteGame: { [weak self] id, saves in self?.deleteGame(id, saves: saves) },
+            onBuildGame: config.onBuildGame.map { cb in { cb() } })
     }
 
     public func change(_ id: String, setting: String, value: String) {

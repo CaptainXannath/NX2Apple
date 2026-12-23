@@ -10,15 +10,19 @@ let package = Package(
         .library(name: "ShellControllers", targets: ["ShellControllers"]),
         // The host layer behind the views: catalogue, settings, game data, cloud saves, log and the launcher seam.
         .library(name: "ShellHost", targets: ["ShellHost"]),
+        // On-device iOS/iPadOS builder (Rust FFI bridge, JIT probe, ad-hoc signer, IPA packager, SwiftUI builder sheet).
+        .library(name: "ShellBuilder", targets: ["ShellBuilder"]),
         .executable(name: "ShellDemo", targets: ["ShellDemo"])
     ],
     targets: [
         .target(name: "ShellUI", resources: [.process("Resources")]),
         .target(name: "ShellControllers", dependencies: ["ShellUI"]),
         .target(name: "ShellHost", dependencies: ["ShellUI", "ShellControllers"], resources: [.process("Resources")]),
-        .executableTarget(name: "ShellDemo", dependencies: ["ShellUI", "ShellControllers", "ShellHost"], resources: [.process("Resources")]),
+        .target(name: "ShellBuilder", dependencies: ["ShellUI", "ShellHost"]),
+        .executableTarget(name: "ShellDemo", dependencies: ["ShellUI", "ShellControllers", "ShellHost", "ShellBuilder"], resources: [.process("Resources")]),
         .testTarget(name: "ShellUITests", dependencies: ["ShellUI"]),
         .testTarget(name: "ShellHostTests", dependencies: ["ShellHost", "ShellUI", "ShellControllers"], resources: [.copy("Fixtures")]),
-        .testTarget(name: "ShellControllersTests", dependencies: ["ShellControllers", "ShellUI"])
+        .testTarget(name: "ShellControllersTests", dependencies: ["ShellControllers", "ShellUI"]),
+        .testTarget(name: "ShellBuilderTests", dependencies: ["ShellBuilder", "ShellHost"])
     ]
 )

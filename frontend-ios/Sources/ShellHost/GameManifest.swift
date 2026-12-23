@@ -12,7 +12,7 @@ public struct GameManifest: Decodable, Equatable, Sendable {
     public var nroCount: Int
     /// `b-<hex>`: the shader translation chain the game was built with. The shell refuses a different one.
     public var chain: String
-    /// `FR` or `FH`.
+    /// `FR`, `FH`, or `JIT` (on-device direct-run build).
     public var loader: String
     public var framework: String
     public var frameworkExecutable: String
@@ -59,7 +59,7 @@ public struct GameManifest: Decodable, Equatable, Sendable {
         guard manifest.chain.hasPrefix("b-"), manifest.chain.count > 2, manifest.chain.dropFirst(2).allSatisfy(\.isHexDigit) else {
             throw GameProblem(cause: .manifestDamaged, reason: ProblemCause.manifestDamaged.label, detail: hostText("chain \"\(manifest.chain)\" is not of the form b-<hex>."))
         }
-        guard ["FR", "FH"].contains(manifest.loader) else {
+        guard ["FR", "FH", "JIT"].contains(manifest.loader) else {
             throw GameProblem(cause: .manifestDamaged, reason: ProblemCause.manifestDamaged.label, detail: hostText("loader \"\(manifest.loader)\" is neither FR nor FH."))
         }
         guard manifest.framework.hasSuffix(".framework"), !manifest.framework.contains("/") else {

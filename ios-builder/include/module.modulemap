@@ -1,0 +1,4 @@
+module CNXBuilderIOS {
+    header "nxbuilder_ios.h"
+    export *
+}

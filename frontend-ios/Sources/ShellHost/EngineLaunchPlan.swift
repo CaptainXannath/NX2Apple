@@ -56,6 +56,10 @@ public struct EngineLaunchPlan: Equatable, Sendable {
         if let cloud = game.cloudSavesURL { env["DM_SAVE_SYNC"] = cloud.path }
         // The shell already showed its own settings, the per-game launcher screen stays out of the way.
         env["DM_LAUNCHER"] = "0"
+        env["DM_GAME_LOADER"] = manifest.loader
+        if manifest.loader == "JIT" {
+            env["DM_JIT_LOAD"] = "1"
+        }
         for (key, value) in game.environment { env[key] = value }
 
         var fromFile: [String] = []

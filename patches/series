@@ -82,3 +82,6 @@
 0121-ios-keys-that-toggle-in-the-in-game-menu-of-a-ga.patch
 0122-mac-home-menu-and-background-pause.patch
 0123-ios-the-in-game-menu-s-own-words-in-the-player-s.patch
+0124-ios-runtime-msl-source-loading.patch
+0125-ios-hybrid-jit-and-generic-host.patch
+0126-ios-shell-on-device-builder-ui.patch

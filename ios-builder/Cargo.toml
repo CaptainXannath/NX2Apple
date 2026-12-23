@@ -1,0 +1,28 @@
+[package]
+name = "nxbuilder-ios"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "In-process iOS/iPadOS on-device builder core for NX2Apple (NSP/XCI/NUP extract, AArch64 NSO rewrite, shader split/translate to MSL, iOS Mach-O game framework synthesizer)"
+
+[lib]
+name = "nxbuilder_ios"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+nxb-extract = { git = "https://github.com/v0lumehi/nxkit.git", rev = "967d685407b608feef14edc98c0c65cebbd7540e" }
+nxb-rewrite = { git = "https://github.com/v0lumehi/nxkit.git", rev = "967d685407b608feef14edc98c0c65cebbd7540e" }
+nxb-split   = { git = "https://github.com/v0lumehi/nxkit.git", rev = "967d685407b608feef14edc98c0c65cebbd7540e" }
+nxb-xlate   = { git = "https://github.com/v0lumehi/nxkit.git", rev = "967d685407b608feef14edc98c0c65cebbd7540e" }
+nxb-shader  = { git = "https://github.com/v0lumehi/nxkit.git", rev = "967d685407b608feef14edc98c0c65cebbd7540e" }
+nxb-romfs   = { git = "https://github.com/v0lumehi/nxkit.git", rev = "967d685407b608feef14edc98c0c65cebbd7540e" }
+nxb-pack    = { git = "https://github.com/v0lumehi/nxkit.git", rev = "967d685407b608feef14edc98c0c65cebbd7540e" }
+nxb-model   = { git = "https://github.com/v0lumehi/nxkit.git", rev = "967d685407b608feef14edc98c0c65cebbd7540e" }
+nxb-pyjson  = { git = "https://github.com/v0lumehi/nxkit.git", rev = "967d685407b608feef14edc98c0c65cebbd7540e" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "debuginfo"

@@ -1,0 +1,127 @@
+name: Build NX2Apple iOS On-Device Builder IPA
+
+on:
+  push:
+    branches: [main, ios-on-device-builder]
+    paths:
+      - 'ios-builder/**'
+      - 'frontend-ios/**'
+      - 'patches/**'
+      - 'tools/build_ios_builder_ipa.py'
+      - '.upstream-ref'
+      - '.github/workflows/build-ios-app.yml'
+  pull_request:
+    paths:
+      - 'ios-builder/**'
+      - 'frontend-ios/**'
+      - 'patches/**'
+      - 'tools/build_ios_builder_ipa.py'
+      - '.upstream-ref'
+      - '.github/workflows/build-ios-app.yml'
+  workflow_dispatch:
+    inputs:
+      skip_sim_slice:
+        description: 'Build device arm64 XCFramework slice only (faster)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ios-ipa:
+    name: Build NX2Apple-iOS-Builder.ipa
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select newest Xcode 26/27 installed on runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          for cand in /Applications/Xcode_27*.app /Applications/Xcode_26*.app /Applications/Xcode.app; do
+            if [ -d "$cand/Contents/Developer" ]; then
+              echo "Selecting $cand"
+              sudo xcode-select -s "$cand/Contents/Developer"
+              break
+            fi
+          done
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i iphoneos || true
+
+      - name: Sync and verify patched nxnative engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/engine.py sync
+          python3 tools/engine.py check
+
+      - name: Install build tools (xcodegen, fonttools, Rust iOS target)
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v xcodegen >/dev/null || brew install xcodegen
+          python3 -m pip install --user fonttools || true
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup update stable
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ios-builder/target
+          key: ${{ runner.os }}-ios-builder-${{ hashFiles('ios-builder/Cargo.toml', 'ios-builder/src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-ios-builder-
+
+      - name: Test Rust ios-builder crate on host
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path ios-builder/Cargo.toml
+
+      - name: Cross-compile NXBuilderIOS.xcframework for iOS arm64
+        shell: bash
+        env:
+          NXBUILDER_BUILD_SIM: ${{ inputs.skip_sim_slice == false && '1' || '0' }}
+          IPHONEOS_DEPLOYMENT_TARGET: '26.0'
+        run: |
+          set -euo pipefail
+          chmod +x ios-builder/build_xcframework.sh
+          ./ios-builder/build_xcframework.sh ios-builder/build/NXBuilderIOS.xcframework
+
+      - name: Run frontend-ios SwiftPM unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift test --package-path frontend-ios --filter ShellBuilderTests
+
+      - name: Build DmHostGeneric.framework, DmShell.app, and pack NX2Apple-iOS-Builder.ipa
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/build_ios_builder_ipa.py \
+            --engine engine \
+            --xcframework ios-builder/build/NXBuilderIOS.xcframework \
+            --out dist/NX2Apple-iOS-Builder.ipa
+
+      - name: Upload NX2Apple-iOS-Builder.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NX2Apple-iOS-Builder-ipa
+          path: dist/NX2Apple-iOS-Builder.ipa
+          if-no-files-found: error

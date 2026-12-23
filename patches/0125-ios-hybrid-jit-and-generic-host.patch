@@ -1,0 +1,229 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NX2Apple Builder <builder@nx2apple.local>
+Date: Tue, 22 Dec 2026 22:17:06 -0600
+Subject: [PATCH 125/126] iOS: support hybrid JIT direct-run and generic host
+ FR game frameworks
+
+Add DM_JIT_LOAD=1 disk-backed executable mapping in loader.c for JIT-enabled iOS devices (StikDebug/TrollStore) and route FR/JIT loaders in ShellMain.m through DmHostGeneric.framework while keeping existing FH game frameworks unchanged.
+
+Upstream-Status: fork-only
+
+Reason: Enable on-device iOS builds to run immediately with JIT or via lightweight Mach-O FR frameworks without recompiling dm/host on-device
+
+Issue: CaptainXannath/NX2Apple#1
+---
+ dm/host/loader.c             | 61 ++++++++++++++++++++++--
+ dm/ios/Shell/ShellMain.m     | 89 ++++++++++++++++++++++++++----------
+ dm/ios/framework/ShellGlue.m |  6 ++-
+ 3 files changed, 125 insertions(+), 31 deletions(-)
+
+diff --git a/dm/host/loader.c b/dm/host/loader.c
+index f8ef151..1b67af2 100644
+--- a/dm/host/loader.c
++++ b/dm/host/loader.c
+@@ -717,11 +717,63 @@ static uint8_t *jit_slot(module_t *m, uint64_t size, uint64_t pre) {
+ 
+ 
+ #if TARGET_OS_IPHONE
+-// iOS does not allow code loaded at run time to execute, and Apple allows an executable only one segment with execute permission (ITMS-90999): the image is compiled into this executable by dm/ios/tools/gen_embed.py --
+-// the two code blocks (original text, patch area) are sections in __TEXT, and W (the rest of ro + data + bss) is a separate RW segment. The three blocks are not adjacent in the file; here one contiguous address range is reserved,
+-// and they are vm_remap'ed back at their original relative positions: code pages with copy=FALSE (sharing the same signed pages with __TEXT, r-x), W with copy=TRUE (copy-on-write, paged only when used).
+-// The run-time layout is byte-identical to the original image. Remapping signed pages to a new address and then executing them on iOS is exactly what libffi's trampoline table (FFI_EXEC_TRAMPOLINE_TABLE) does
++// iOS does not allow code loaded at run time to execute unless JIT (CS_DEBUGGED / StikDebug / TrollStore) is active,
++// and Apple allows an executable only one segment with execute permission (ITMS-90999): for non-JIT builds the image is
++// compiled or synthesized into a signed framework and vm_remap'ed back at its original relative positions.
++// When DM_JIT_LOAD=1 is set and JIT is active on-device, map_image_jit() loads <dir>/<mod>.patched.bin directly into
++// executable memory so on-device builds can run immediately without re-signing an IPA.
+ #include <mach/mach.h>
++#include <libkern/OSCacheControl.h>
++#include <dlfcn.h>
++static int dm_ios_jit_enabled(void) {
++    const char *e = getenv("DM_JIT_LOAD");
++    return e && !strcmp(e, "1");
++}
++static uint8_t *slurp_ios(const char *path, size_t *n) {
++    int fd = open(path, O_RDONLY);
++    if (fd < 0) die("open %s", path);
++    struct stat st; fstat(fd, &st);
++    uint8_t *p = malloc((size_t)st.st_size);
++    if (!p || read(fd, p, (size_t)st.st_size) != st.st_size) die("read %s", path);
++    close(fd); *n = (size_t)st.st_size; return p;
++}
++static void seal_exec_jit(const char *mod, void *addr, size_t len) {
++    if (!len) return;
++    sys_icache_invalidate(addr, len);
++    if (mprotect(addr, len, PROT_READ | PROT_EXEC))
++        die("%s JIT mprotect(%p, %#zx, RX) failed: enable JIT (StikDebug/TrollStore) or export a signed IPA for SideStore", mod, addr, len);
++}
++static void map_image_jit(module_t *m, const char *dir) {
++    char path[1024]; snprintf(path, sizeof path, "%s/%s.patched.bin", dir, m->name);
++    size_t sz = 0; uint8_t *raw = slurp_ios(path, &sz);
++    if (m->patch_off < 0) {
++        uint64_t pre = (uint64_t)-m->patch_off, fl = m->file_image_len, bl = m->back_len;
++        if (sz < fl + bl) die("%s is shorter than FILE_IMAGE_LEN %#llx + BACK_LEN %#llx", path, (unsigned long long)fl, (unsigned long long)bl);
++        m->size = m->image_size; m->patch_len = (sz - bl - fl + 0x3FFF) & ~0x3FFFull;
++        if (m->patch_len > pre) die("%s patch area of %#llx bytes does not fit in the %#llx before the base", path, (unsigned long long)m->patch_len, (unsigned long long)pre);
++        uint8_t *slot = jit_slot(m, m->size, pre);
++        uint8_t *a = mmap(slot ? slot - pre : NULL, pre + m->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | (slot ? MAP_FIXED : 0), -1, 0);
++        if (a == MAP_FAILED) die("%s JIT mmap %#llx", m->name, (unsigned long long)(pre + m->size));
++        m->base = a + pre;
++        memcpy(m->base, raw, fl); memcpy(a, raw + fl, sz - bl - fl); if (bl) memcpy(m->base + m->back_off, raw + sz - bl, bl);
++        free(raw); install_key_page(m);
++        if (bl) seal_exec_jit(m->name, m->base + m->back_off, bl);
++        uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
++        seal_exec_jit(m->name, m->base, rx);
++        seal_exec_jit(m->name, a, m->patch_len);
++        if (pre > m->patch_len && mprotect(a + m->patch_len, pre - m->patch_len, PROT_NONE)) die("%s mprotect gap", m->name);
++        return;
++    }
++    m->size = (sz + 0x3FFF) & ~0x3FFFull;
++    uint8_t *slot = jit_slot(m, m->size, 0);
++    m->base = mmap(slot, m->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | (slot ? MAP_FIXED : 0), -1, 0);
++    if (m->base == MAP_FAILED) die("%s JIT mmap", m->name);
++    memcpy(m->base, raw, sz); free(raw); install_key_page(m);
++    uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
++    seal_exec_jit(m->name, m->base, rx);
++    uint64_t po = m->patch_off & ~0x3FFFull;
++    seal_exec_jit(m->name, m->base + po, m->size - po);
++}
+ static void remap_at(module_t *m, vm_address_t to, const void *from, unsigned long size, boolean_t copy, vm_prot_t need) {
+     vm_address_t a = to; vm_prot_t cur = 0, max = 0;
+     kern_return_t kr = vm_remap(mach_task_self(), &a, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)from, copy, &cur, &max, VM_INHERIT_NONE);
+@@ -753,6 +805,7 @@ static int nro_pieces(const char *name, const uint8_t **x0, unsigned long *z0, c
+     return 0;
+ }
+ static void map_image(module_t *m, const char *dir) {
++    if (dm_ios_jit_enabled()) { map_image_jit(m, dir); return; }
+     (void)dir;
+     char sx0[17], sx1[17], dm[17]; const char *g = embed_tag();
+     snprintf(sx0, sizeof sx0, "__dm%s%sx0", g, m->name); snprintf(sx1, sizeof sx1, "__dm%s%sx1", g, m->name); snprintf(dm, sizeof dm, "__DM%s%sW", g, m->name);
+diff --git a/dm/ios/Shell/ShellMain.m b/dm/ios/Shell/ShellMain.m
+index 6024d8c..2bb7f39 100644
+--- a/dm/ios/Shell/ShellMain.m
++++ b/dm/ios/Shell/ShellMain.m
+@@ -224,43 +224,82 @@ const char *dm_shell_start_game(const char *const *keys, const char *const *valu
+         fprintf(stderr, "boot: %s=%s\n", keys[i], values[i]);   // every one: a report then shows which of the game's settings reached the engine
+     }
+     if (cwd && *cwd) chdir(cwd);
+-    // dlopen + dlsym + dladdr verify the framework's image and find its own host's entry points (ShellGlue.h, framework/ShellGlue.m),
+-    // after the environment is set and before the framework's host starts loading.
+-    void *h = dlopen(executable, RTLD_LAZY | RTLD_LOCAL);
+-    if (!h) {
+-        snprintf(err, sizeof err, "The game's code could not be loaded: %s", dlerror() ?: "no reason given");
+-        fprintf(stderr, "[RED] boot: dlopen %s failed: %s\n", executable, err);
+-        return err;
+-    }
+-    dlerror();
+-    void *sym = dlsym(h, marker);
+-    Dl_info info;
+-    if (!sym || !dladdr(sym, &info) || !info.dli_fbase) {
+-        snprintf(err, sizeof err, "The game's code is damaged (no %s symbol). Install the game again.", marker);
+-        fprintf(stderr, "[RED] boot: %s: %s\n", executable, err);
+-        return err;
++    const char *loader_kind = getenv("DM_GAME_LOADER");
++    int is_jit = loader_kind && !strcmp(loader_kind, "JIT");
++    int is_fr  = loader_kind && !strcmp(loader_kind, "FR");
++
++    void *game_fbase = NULL;
++    void *host_handle = NULL;
++    const void *host_fbase = NULL;
++
++    if (is_jit) {
++        // Direct-run on-device JIT build: modules load from disk inside DmHostGeneric.framework.
++        NSString *genericExe = [NSBundle.mainBundle.privateFrameworksPath stringByAppendingPathComponent:@"DmHostGeneric.framework/DmHostGeneric"];
++        host_handle = dlopen(genericExe.fileSystemRepresentation, RTLD_LAZY | RTLD_LOCAL);
++        if (!host_handle) {
++            snprintf(err, sizeof err, "The generic host framework could not be loaded: %s", dlerror() ?: "no reason given");
++            fprintf(stderr, "[RED] boot: dlopen %s failed: %s\n", genericExe.UTF8String, err);
++            return err;
++        }
++        Dl_info hinfo;
++        void *hsym = dlsym(host_handle, "dm_glue_start_game");
++        if (hsym && dladdr(hsym, &hinfo)) host_fbase = hinfo.dli_fbase;
++    } else {
++        // dlopen + dlsym + dladdr verify the game framework's image.
++        void *h = dlopen(executable, RTLD_LAZY | RTLD_LOCAL);
++        if (!h) {
++            snprintf(err, sizeof err, "The game's code could not be loaded: %s", dlerror() ?: "no reason given");
++            fprintf(stderr, "[RED] boot: dlopen %s failed: %s\n", executable, err);
++            return err;
++        }
++        dlerror();
++        void *sym = dlsym(h, marker);
++        Dl_info info;
++        if (!sym || !dladdr(sym, &info) || !info.dli_fbase) {
++            snprintf(err, sizeof err, "The game's code is damaged (no %s symbol). Install the game again.", marker);
++            fprintf(stderr, "[RED] boot: %s: %s\n", executable, err);
++            return err;
++        }
++        game_fbase = (void *)info.dli_fbase;
++        if (is_fr || !dlsym(h, "dm_glue_start_game")) {
++            // Lightweight on-device synthesized FR framework: delegate host execution to DmHostGeneric.framework.
++            NSString *genericExe = [NSBundle.mainBundle.privateFrameworksPath stringByAppendingPathComponent:@"DmHostGeneric.framework/DmHostGeneric"];
++            host_handle = dlopen(genericExe.fileSystemRepresentation, RTLD_LAZY | RTLD_LOCAL);
++            if (!host_handle) {
++                snprintf(err, sizeof err, "The generic host framework could not be loaded for FR game: %s", dlerror() ?: "no reason given");
++                fprintf(stderr, "[RED] boot: dlopen %s failed: %s\n", genericExe.UTF8String, err);
++                return err;
++            }
++            Dl_info hinfo;
++            void *hsym = dlsym(host_handle, "dm_glue_start_game");
++            if (hsym && dladdr(hsym, &hinfo)) host_fbase = hinfo.dli_fbase;
++        } else {
++            host_handle = h;
++            host_fbase = info.dli_fbase;
++        }
+     }
+-    const int *ver = dlsym(h, "dm_glue_version");
+-    dm_glue_start_fn start = (dm_glue_start_fn)dlsym(h, "dm_glue_start_game");
+-    dm_glue_present_fn present = (dm_glue_present_fn)dlsym(h, "dm_glue_present_game");
+-    dm_glue_focus_fn focus = (dm_glue_focus_fn)dlsym(h, "dm_glue_focus_event");
++
++    const int *ver = dlsym(host_handle, "dm_glue_version");
++    dm_glue_start_fn start = (dm_glue_start_fn)dlsym(host_handle, "dm_glue_start_game");
++    dm_glue_present_fn present = (dm_glue_present_fn)dlsym(host_handle, "dm_glue_present_game");
++    dm_glue_focus_fn focus = (dm_glue_focus_fn)dlsym(host_handle, "dm_glue_focus_event");
+     if (!ver || *ver != DM_GLUE_VERSION || !start || !present || !focus) {
+-        snprintf(err, sizeof err, "This game's framework was built without its host (glue version %d, expected %d). Rebuild the game in the launcher.",
++        snprintf(err, sizeof err, "Host framework glue mismatch (glue version %d, expected %d). Rebuild the app.",
+                  ver ? *ver : 0, DM_GLUE_VERSION);
+         fprintf(stderr, "[RED] boot: %s: %s\n", executable, err);
+         return err;
+     }
+-    fprintf(stderr, "boot: game framework %s (handle %p, image base %p, glue v%d)\n", executable, h, info.dli_fbase, *ver);
+-    save_framework_data(info.dli_fbase);
+-    const char *why = start(argv, argc, info.dli_fbase);
++    fprintf(stderr, "boot: loader=%s game=%p host=%p glue=v%d\n", loader_kind ?: "FH", game_fbase, host_fbase, *ver);
++    save_framework_data(host_fbase);
++    const char *why = start(argv, argc, game_fbase);
+     if (why) {
+         snprintf(err, sizeof err, "%s", why);
+         fprintf(stderr, "[RED] boot: %s: %s\n", executable, err);
+-        restore_framework_data(info.dli_fbase);
++        restore_framework_data(host_fbase);
+         return err;
+     }
+     strlcpy(g_active_exe, executable, sizeof g_active_exe);
+-    g_active_fbase = info.dli_fbase;
++    g_active_fbase = host_fbase;
+     g_present = present;
+     g_focus = focus;
+     g_boot_ok = 1;
+diff --git a/dm/ios/framework/ShellGlue.m b/dm/ios/framework/ShellGlue.m
+index 05db700..03b928e 100644
+--- a/dm/ios/framework/ShellGlue.m
++++ b/dm/ios/framework/ShellGlue.m
+@@ -25,9 +25,11 @@ static int g_boot_ok;
+ 
+ __attribute__((used, visibility("default")))
+ const char *dm_glue_start_game(const char *const *argv, int argc, const void *game_image) {
+-    if (argc < 2 || !game_image) return "The game's start arguments are incomplete.";
++    const char *jit = getenv("DM_JIT_LOAD");
++    int jit_mode = jit && !strcmp(jit, "1");
++    if (argc < 2 || (!game_image && !jit_mode)) return "The game's start arguments are incomplete.";
+     front_hud_env();   // before the early loading below can make a device (main.m's order)
+-    dm_set_game_image_header(game_image);
++    if (game_image) dm_set_game_image_header(game_image);
+     for (int i = 0; i < g_argc; i++) free(g_argv[i]);
+     free(g_argv);
+     g_argc = argc; g_argv = calloc((size_t)argc + 1, sizeof(char *));

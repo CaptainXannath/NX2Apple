@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NX2Apple Builder <builder@nx2apple.local>
+Date: Tue, 22 Dec 2026 22:16:46 -0600
+Subject: [PATCH 124/126] iOS: compile MSL .metal sources on-device when
+ .metallib is absent
+
+Allow nvn_mtl.m, hle_vk.m and hle_gl.m to fall back to sibling .metal MSL sources (both on disk and inside b-<chain>.img) via MTLDevice newLibraryWithSource with preserveInvariance enabled, enabling games built directly on iOS without Apple's offline metal CLI.
+
+Upstream-Status: fork-only
+
+Reason: Support on-device iOS builds that pack translated MSL sources instead of offline-compiled .metallib files
+
+Issue: CaptainXannath/NX2Apple#1
+---
+ dm/gfx/gl/hle_gl.m   | 10 ++++++++++
+ dm/gfx/nvn/nvn_mtl.m | 32 ++++++++++++++++++++++++++++++++
+ dm/gfx/vk/hle_vk.m   | 10 ++++++++++
+ 3 files changed, 52 insertions(+)
+
+diff --git a/dm/gfx/gl/hle_gl.m b/dm/gfx/gl/hle_gl.m
+index c3db28a..d95d3a1 100644
+--- a/dm/gfx/gl/hle_gl.m
++++ b/dm/gfx/gl/hle_gl.m
+@@ -189,6 +189,16 @@ static void sh_load(void) {
+     snprintf(p, sizeof p, "%s/gl/gl_shaders.metallib", d);
+     NSError *err = nil;
+     g_lib = [g_dev newLibraryWithURL:[NSURL fileURLWithPath:@(p)] error:&err];
++    if (!g_lib) {
++        snprintf(p, sizeof p, "%s/gl/gl_shaders.metal", d);
++        NSString *src = [NSString stringWithContentsOfFile:@(p) encoding:NSUTF8StringEncoding error:nil];
++        if (src) {
++            MTLCompileOptions *opts = [MTLCompileOptions new];
++            opts.preserveInvariance = YES;
++            err = nil;
++            g_lib = [g_dev newLibraryWithSource:src options:opts error:&err];
++        }
++    }
+     if (!g_lib) GLOG("[RED] shader library failed to load %s: %s", p, err.localizedDescription.UTF8String);
+ }
+ static const shinfo *sh_find(const char *key, int frag) { shinfo k; memcpy(k.key, key, 16); k.frag = frag; return g_nsh ? bsearch(&k, g_sh, g_nsh, sizeof *g_sh, sh_cmp) : NULL; }
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 167c0ce..93e4b30 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -5863,6 +5863,35 @@ static NSString *lib_name(NSString *path) {
+ }
+ static id<MTLLibrary> lib_from_file_(NSString *path, NSError **err);
+ static id<MTLLibrary> lib_from_file(NSString *path, NSError **err) { return lib_tag(lib_from_file_(path, err), lib_name(path)); }
++static id<MTLLibrary> lib_from_msl_source(NSString *metallib_path, NSError **err) {
++    if (![metallib_path hasSuffix:@".metallib"]) return nil;
++    NSString *msl_path = [[metallib_path substringToIndex:metallib_path.length - 9] stringByAppendingString:@".metal"];
++    NSData *src_data = nil;
++    int fd = open(msl_path.fileSystemRepresentation, O_RDONLY);
++    if (fd >= 0) {
++        struct stat st;
++        if (!fstat(fd, &st) && st.st_size > 0) {
++            void *buf = malloc((size_t)st.st_size);
++            if (buf) {
++                if (read(fd, buf, (size_t)st.st_size) == st.st_size) src_data = [NSData dataWithBytesNoCopy:buf length:(NSUInteger)st.st_size freeWhenDone:YES];
++                else free(buf);
++            }
++        }
++        close(fd);
++    } else {
++        romfs_img *img; const img_ent *x = msl_image_file(msl_path, &img); msl_map f;
++        if (x && msl_image_map(img, x, &f)) {
++            src_data = [NSData dataWithBytes:f.data length:f.size];
++            munmap(f.base, f.base_len);
++        }
++    }
++    if (!src_data) return nil;
++    NSString *src = [[NSString alloc] initWithData:src_data encoding:NSUTF8StringEncoding];
++    if (!src) return nil;
++    MTLCompileOptions *opts = [MTLCompileOptions new];
++    opts.preserveInvariance = YES;
++    return [g_dev newLibraryWithSource:src options:opts error:err];
++}
+ static id<MTLLibrary> lib_from_file_(NSString *path, NSError **err) {
+     int fd = open(path.fileSystemRepresentation, O_RDONLY); struct stat st;
+     if (fd < 0) {   // not in the folder: the library's image, whose one descriptor is shared, and only this file's pages are mapped
+@@ -5872,6 +5901,9 @@ static id<MTLLibrary> lib_from_file_(NSString *path, NSError **err) {
+             dispatch_data_t d = dispatch_data_create(f.data, f.size, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ munmap(base, base_len); });
+             return [g_dev newLibraryWithData:d error:err];
+         }
++        // On-device iOS builder packs translated .metal sources into b-<chain>.img because iOS has no offline metal CLI.
++        id<MTLLibrary> msl_lib = lib_from_msl_source(path, err);
++        if (msl_lib) return msl_lib;
+         if (!x) errno = open_errno;
+     }
+     if (fd < 0 || fstat(fd, &st) || st.st_size <= 0) { if (fd >= 0) close(fd); if (err) *err = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"cannot open %@", path]}]; return nil; }
+diff --git a/dm/gfx/vk/hle_vk.m b/dm/gfx/vk/hle_vk.m
+index bdf70f5..964b515 100644
+--- a/dm/gfx/vk/hle_vk.m
++++ b/dm/gfx/vk/hle_vk.m
+@@ -162,6 +162,16 @@ static void sh_load(void) {
+     snprintf(p, sizeof p, "%s/vk/vk_shaders.metallib", d);
+     NSError *err = nil;
+     g_lib = [g_dev newLibraryWithURL:[NSURL fileURLWithPath:@(p)] error:&err];
++    if (!g_lib) {
++        snprintf(p, sizeof p, "%s/vk/vk_shaders.metal", d);
++        NSString *src = [NSString stringWithContentsOfFile:@(p) encoding:NSUTF8StringEncoding error:nil];
++        if (src) {
++            MTLCompileOptions *opts = [MTLCompileOptions new];
++            opts.preserveInvariance = YES;
++            err = nil;
++            g_lib = [g_dev newLibraryWithSource:src options:opts error:&err];
++        }
++    }
+     if (!g_lib) LOG("[vk] [RED] shader library failed to load %s: %s", p, err.localizedDescription.UTF8String);
+ }
+ static const shinfo *sh_find(const char *key) { shinfo k; memcpy(k.key, key, 16); return g_nsh ? bsearch(&k, g_sh, g_nsh, sizeof *g_sh, sh_cmp) : NULL; }

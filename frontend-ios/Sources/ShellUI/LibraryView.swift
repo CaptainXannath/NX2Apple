@@ -562,6 +562,9 @@ public struct LibraryView: View {
 
     var libraryActions: [ToolbarAction] {
         var items: [ToolbarAction] = []
+        if let onBuild = actions.onBuildGame {
+            items.append(.init(title: "Build", symbol: "plus.circle", id: "builder.open", target: "lib.builder", placement: .actions, action: onBuild))
+        }
         items.append(.init(title: "Controllers", symbol: controllers.isEmpty ? "gamecontroller" : "gamecontroller.fill", id: "controllers.open", target: "lib.controllers", placement: .actions, action: openControllers))
         items.append(.init(title: "Settings", symbol: "gearshape", id: "shellSettings.open", target: "lib.shellSettings", placement: .actions, action: openShellSettings))
         return items

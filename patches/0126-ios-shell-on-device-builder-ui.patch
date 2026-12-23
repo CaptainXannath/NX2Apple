@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NX2Apple Builder <builder@nx2apple.local>
+Date: Tue, 22 Dec 2026 22:17:14 -0600
+Subject: [PATCH 126/126] iOS shell: wire on-device ShellBuilder UI and
+ BuiltGames catalog
+
+Link ShellBuilder into DmShell in project-shell.yml and wire OnDeviceBuildCoordinator and BuilderSheetView into ShellLibrary so players can build Switch and Switch 2 games directly on iOS/iPadOS.
+
+Upstream-Status: fork-only
+
+Reason: Expose the on-device iOS builder sheet and scan Documents/BuiltGames inside DmShell
+
+Issue: CaptainXannath/NX2Apple#1
+---
+ dm/ios/Shell/ShellApp.swift | 38 ++++++++++++++++++++++++++++++++++---
+ dm/ios/project-shell.yml    |  2 ++
+ 2 files changed, 37 insertions(+), 3 deletions(-)
+
+diff --git a/dm/ios/Shell/ShellApp.swift b/dm/ios/Shell/ShellApp.swift
+index 6e0e849..97021d8 100644
+--- a/dm/ios/Shell/ShellApp.swift
++++ b/dm/ios/Shell/ShellApp.swift
+@@ -7,6 +7,7 @@
+ import Foundation
+ import SwiftUI
+ import UIKit
++import ShellBuilder
+ import ShellHost
+ import ShellUI
+ 
+@@ -44,17 +45,48 @@ private func withCStrings<R>(_ strings: [String], _ body: (UnsafePointer<UnsafeP
+     return copies.withUnsafeBufferPointer { body($0.baseAddress!) }
+ }
+ 
++/// Root view pairing the library (`ShellHostView`) with the on-device iOS builder sheet (`BuilderSheetView`).
++private struct ShellBuilderRootView: View {
++    let model: ShellHostModel
++    @Bindable var presenter: ShellBuilderPresenter
++
++    var body: some View {
++        ShellHostView(model: model)
++            .sheet(isPresented: $presenter.isPresented) {
++                BuilderSheetView(coordinator: presenter.coordinator)
++            }
++    }
++}
++
++@MainActor @Observable private final class ShellBuilderPresenter {
++    var isPresented = false
++    let coordinator: OnDeviceBuildCoordinator
++    init(coordinator: OnDeviceBuildCoordinator) {
++        self.coordinator = coordinator
++    }
++}
++
+ /// The library's root controller, for ShellMain.m's scene delegate.
+ @objc(ShellLibrary) final class ShellLibrary: NSObject {
+     @MainActor @objc static func makeController() -> UIViewController {
+         let info = Bundle.main.infoDictionary ?? [:]
+         // The shader chain the host was compiled with (build_shell.sh writes DMChain): a framework built for another one needs an app update
+-        let chain = (info["DMChain"] as? String).map { "b-" + $0 }
++        let chain = (info["DMChain"] as? String).map { $0.hasPrefix("b-") ? $0 : "b-" + $0 }
+         let frameworks = Bundle.main.privateFrameworksURL ?? Bundle.main.bundleURL.appendingPathComponent("Frameworks", isDirectory: true)
++        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
++        let builtGames = documents.appendingPathComponent("BuiltGames", isDirectory: true)
++
++        var reloadLibrary: (@MainActor () -> Void)?
++        let coordinator = OnDeviceBuildCoordinator(onLibraryChanged: { reloadLibrary?() })
++        let presenter = ShellBuilderPresenter(coordinator: coordinator)
++
+         let config = ShellHostConfig(gamesRoot: frameworks, appDataRoot: ShellHostConfig.defaultAppDataRoot(),
++                                     builtGamesRoot: builtGames,
+                                      environment: HostEnvironment(chain: chain),
+-                                     updateURL: URL(string: "https://github.com/LNPANDY/NX2Apple/releases"))
++                                     updateURL: URL(string: "https://github.com/CaptainXannath/NX2Apple/releases"),
++                                     onBuildGame: { presenter.isPresented = true })
+         let model = ShellHostModel(config: config, launcher: EngineGameLauncher(), picker: DocumentFolderPicker())
++        reloadLibrary = { model.reload() }
+         model.startControllers()
+         for entry in model.entries {
+             fputs("shell: game \(entry.id) \(entry.title) at \(entry.frameworkURL?.lastPathComponent ?? "-")\(entry.problem.map { ", broken: \($0.reason), \($0.detail)" } ?? "")\n", stderr)
+@@ -66,7 +98,7 @@ private func withCStrings<R>(_ strings: [String], _ body: (UnsafePointer<UnsafeP
+             fputs("shell: DM_SHELL_PLAY=\(id) (\(state))\n", stderr)
+             DispatchQueue.main.async { model.play(id) }
+         }
+-        let host = UIHostingController(rootView: ShellHostView(model: model))
++        let host = UIHostingController(rootView: ShellBuilderRootView(model: model, presenter: presenter))
+         host.view.backgroundColor = .black
+         return host
+     }
+diff --git a/dm/ios/project-shell.yml b/dm/ios/project-shell.yml
+index fe73f4d..a2ffe4d 100644
+--- a/dm/ios/project-shell.yml
++++ b/dm/ios/project-shell.yml
+@@ -35,6 +35,8 @@ targets:
+         product: ShellControllers
+       - package: ShellUI
+         product: ShellHost
++      - package: ShellUI
++        product: ShellBuilder
+       # @FRAMEWORKS@ (build_shell.sh: one "- framework: <path>" entry per game, embedded and signed with the app, not linked: the shell dlopens the chosen one)
+     info:
+       path: Gen/Info.plist
